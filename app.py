@@ -207,7 +207,7 @@ with col_pdf:
 
 with col_md:
     uploaded_md = st.file_uploader(
-        "🪪 2. Datos personales (Opcional)",
+        "🪪 2. Contexto / Datos Personales (.md · Opcional)",
         type=["md", "txt"],
         key="md_uploader",
     )
@@ -264,9 +264,9 @@ if uploaded_md is not None:
         personal_md_text = decode_markdown_bytes(uploaded_md.getvalue())
         with col_md:
             st.caption(
-                f"🪪 Datos verificados · {len(personal_md_text):,} caracteres · Prioridad alta"
+                f"🪪 Contexto Maestro (.md) · {len(personal_md_text):,} caracteres · Prioridad alta"
             )
-            with st.expander("Ver datos personales cargados", expanded=False):
+            with st.expander("Ver contenido Markdown cargado", expanded=False):
                 st.text_area(
                     "Contenido Markdown",
                     value=personal_md_text,

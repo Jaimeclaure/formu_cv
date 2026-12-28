@@ -8,12 +8,21 @@ imágenes, anchos de columna, altos de fila y fórmulas originales.
 from __future__ import annotations
 
 import io
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 import openpyxl
 from openpyxl.cell.cell import MergedCell
 from openpyxl.utils import get_column_letter
+
+
+NUMBERED_SECTION_RE = re.compile(r"^\s*(?:1|I)\s*[\.\)\-:]\s*\S+", re.IGNORECASE)
+ANY_NUMBERED_SECTION_RE = re.compile(r"^\s*\d{1,2}\s*[\.\)\-:]\s*\S+")
+INTERNAL_USE_RE = re.compile(
+    r"(uso\s+interno|evaluaci[oó]n\s+interna|exclusivo\s+para\s+rrhh|solo\s+para\s+uso\s+interno|persona\s+que\s+realiz[oó]\s+la\s+preselecci[oó]n)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -173,6 +182,68 @@ def _detect_vertical_blocks(
     return row_to_block, blocks
 
 
+def _detect_protected_rows(ws: Any, active_max_row: int) -> tuple[int, set[int], set[int]]:
+    """Detecta automáticamente:
+    1. ``first_form_row``: fila donde comienza la primera sección real del formulario.
+       Todas las filas anteriores (cabecera institucional, logo, título, código Rev)
+       quedan protegidas y excluidas de escritura.
+    2. ``header_rows``: conjunto de filas de cabecera institucional (``1 .. first_form_row - 1``).
+    3. ``internal_use_rows``: conjunto de filas pertenecientes a secciones de ``(uso interno)``.
+    """
+    first_form_row = 1
+    search_limit = min(active_max_row, 25)
+
+    # 1) Buscar la primera sección numerada (ej. "1. DATOS PERSONALES")
+    for r in range(1, search_limit + 1):
+        row_texts = [
+            _clean_cell_display(ws.cell(row=r, column=c).value)
+            for c in range(1, ws.max_column + 1)
+            if ws.cell(row=r, column=c).value is not None
+            and str(ws.cell(row=r, column=c).value).strip() != ""
+        ]
+        if any(NUMBERED_SECTION_RE.match(t) for t in row_texts):
+            first_form_row = r
+            break
+
+    # 2) Respaldo: si no hay sección "1.", verificar si hay imágenes o códigos de revisión en las primeras filas
+    if first_form_row == 1:
+        max_img_row = 0
+        for img in getattr(ws, "_images", []):
+            anchor = getattr(img, "anchor", None)
+            to_obj = getattr(anchor, "to", None)
+            from_obj = getattr(anchor, "_from", None)
+            if to_obj is not None and hasattr(to_obj, "row"):
+                max_img_row = max(max_img_row, int(to_obj.row) + 1)
+            elif from_obj is not None and hasattr(from_obj, "row"):
+                max_img_row = max(max_img_row, int(from_obj.row) + 1)
+        if 0 < max_img_row < active_max_row:
+            first_form_row = max_img_row + 1
+
+    header_rows = set(range(1, first_form_row))
+
+    # 3) Detectar secciones marcadas como "(uso interno)" o equivalentes
+    internal_use_rows: set[int] = set()
+    in_internal_section = False
+    for r in range(first_form_row, active_max_row + 1):
+        row_texts = [
+            _clean_cell_display(ws.cell(row=r, column=c).value)
+            for c in range(1, ws.max_column + 1)
+            if ws.cell(row=r, column=c).value is not None
+            and str(ws.cell(row=r, column=c).value).strip() != ""
+        ]
+        joined = " ".join(row_texts)
+        if INTERNAL_USE_RE.search(joined):
+            in_internal_section = True
+        elif in_internal_section and any(ANY_NUMBERED_SECTION_RE.match(t) for t in row_texts):
+            # Si apareciera otra sección numerada no marcada como uso interno, salir
+            in_internal_section = False
+
+        if in_internal_section:
+            internal_use_rows.add(r)
+
+    return first_form_row, header_rows, internal_use_rows
+
+
 def _format_header_summary(col_headers: dict[int, str]) -> str:
     """Agrupa columnas consecutivas con el mismo encabezado en una descripción legible.
 
@@ -261,6 +332,7 @@ def analyze_excel_structure(excel_bytes: bytes) -> WorkbookStructure:
             )
             continue
 
+        first_form_row, header_rows, internal_use_rows = _detect_protected_rows(ws, active_max_row)
         row_to_block, vertical_blocks = _detect_vertical_blocks(ws, bounds_map, span_map)
         block_by_label = {b["label"]: b for b in vertical_blocks}
 
@@ -270,6 +342,18 @@ def analyze_excel_structure(excel_bytes: bytes) -> WorkbookStructure:
         active_col_span = max(1, active_max_col - active_min_col + 1)
 
         for r in range(1, active_max_row + 1):
+            # Excluir completamente la cabecera institucional (logo, título, código Rev)
+            if r in header_rows:
+                continue
+
+            # Excluir secciones de uso interno del conjunto de celdas editables
+            if r in internal_use_rows:
+                if r == min(internal_use_rows):
+                    row_lines.append(
+                        f"Filas {min(internal_use_rows)}-{max(internal_use_rows)}: "
+                        "[SECCIÓN DE USO INTERNO — PROTEGIDA, NO RELLENAR]"
+                    )
+                continue
             # Primera pasada sobre la fila para detectar si es banner de sección o fila de encabezados
             non_empty_entries: list[tuple[int, int, str, str, bool]] = []
             empty_entries: list[tuple[int, int, str]] = []
@@ -399,8 +483,16 @@ def analyze_excel_structure(excel_bytes: bytes) -> WorkbookStructure:
                         f"  ↳ [ENCABEZADOS DE TABLA]: {_format_header_summary(active_col_headers)}"
                     )
 
-        # Resumen de bloques verticales con límites estrictos de filas al inicio de la hoja
+        # Resumen de filas protegidas y bloques verticales al inicio de la hoja
         header_preamble: list[str] = []
+        if header_rows:
+            header_preamble.append(
+                f"[CABECERA INSTITUCIONAL PROTEGIDA]: Filas 1-{first_form_row - 1} reservadas para logo/título/código (PROHIBIDO escribir aquí)."
+            )
+        if internal_use_rows:
+            header_preamble.append(
+                f"[USO INTERNO PROTEGIDO]: Filas {min(internal_use_rows)}-{max(internal_use_rows)} reservadas para evaluación interna (PROHIBIDO escribir aquí)."
+            )
         valid_blocks = [b for b in vertical_blocks if b["fillable_rows"]]
         if valid_blocks:
             header_preamble.append(
@@ -453,10 +545,11 @@ def apply_fills_to_excel(
     - No modifica estilos, fuentes, bordes, colores, imágenes ni anchos de columna.
     """
     wb = openpyxl.load_workbook(io.BytesIO(excel_bytes))
-    sheet_maps: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+    sheet_maps: dict[str, tuple[dict[str, str], dict[str, str], set[int], set[int]]] = {}
     for ws in wb.worksheets:
         a_map, s_map, _ = _build_merged_maps(ws)
-        sheet_maps[ws.title] = (a_map, s_map)
+        _, h_rows, int_rows = _detect_protected_rows(ws, ws.max_row)
+        sheet_maps[ws.title] = (a_map, s_map, h_rows, int_rows)
 
     applied: list[AppliedCellChange] = []
     skipped: list[SkippedCellChange] = []
@@ -485,7 +578,7 @@ def apply_fills_to_excel(
                 continue
 
         ws = wb[sheet_name]
-        anchor_map, span_map = sheet_maps[sheet_name]
+        anchor_map, span_map, header_rows, internal_use_rows = sheet_maps[sheet_name]
         target_coord = anchor_map.get(raw_coord, raw_coord)
 
         if (sheet_name, target_coord) in written_keys:
@@ -508,6 +601,28 @@ def apply_fills_to_excel(
                     cell=raw_coord,
                     value=value,
                     reason="Coordenada de celda inválida.",
+                )
+            )
+            continue
+
+        if cell.row in header_rows:
+            skipped.append(
+                SkippedCellChange(
+                    sheet=sheet_name,
+                    cell=target_coord,
+                    value=value,
+                    reason="Fila protegida: cabecera institucional / logo del documento.",
+                )
+            )
+            continue
+
+        if cell.row in internal_use_rows:
+            skipped.append(
+                SkippedCellChange(
+                    sheet=sheet_name,
+                    cell=target_coord,
+                    value=value,
+                    reason="Fila protegida: sección de uso interno.",
                 )
             )
             continue

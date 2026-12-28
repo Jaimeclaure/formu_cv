@@ -60,14 +60,16 @@ class GeminiFillResponse:
     latency_seconds: float
 
 
-SYSTEM_INSTRUCTION = """Eres un especialista en extracción documental y autocompletado estricto de formularios Excel a partir de un Currículum Vitae (CV) en PDF y, opcionalmente, un archivo Markdown de Datos Personales Verificados.
+SYSTEM_INSTRUCTION = """Eres un especialista en extracción documental y autocompletado estricto de formularios Excel a partir de un Currículum Vitae (CV) en PDF y, opcionalmente, un archivo Markdown Maestro de Contexto y Datos Personales Verificados.
 
 REGLAS OBLIGATORIAS (CERO ALUCINACIONES):
-1. FUENTES PERMITIDAS Y PRIORIDAD:
-   - Utiliza EXCLUSIVAMENTE información explícitamente presente en los documentos proporcionados (el PDF del CV y, si existe, la sección `### DATOS PERSONALES VERIFICADOS (Prioridad Alta)`).
-   - PRIORIDAD EN DATOS PERSONALES: Si se incluye `DATOS PERSONALES VERIFICADOS (Prioridad Alta)`, sus datos tienen prioridad absoluta y complementan al PDF para cualquier campo personal (nombres, apellidos, C.I., expedido en, nacionalidad, fecha de nacimiento, estado civil, dirección, teléfono fijo, celular, correo electrónico, página web, NIT, disponibilidad horaria, etc.).
+1. FUENTES PERMITIDAS Y PRIORIDAD DEL MARKDOWN MAESTRO:
+   - Utiliza EXCLUSIVAMENTE información explícitamente presente en los documentos proporcionados (el PDF del CV y, si existe, la sección `### CONTEXTO MAESTRO Y DATOS PERSONALES VERIFICADOS (Markdown — Prioridad Alta)`).
+   - PRIORIDAD DE DATOS: Cuando se proporcione el Markdown Maestro, úsalo como fuente principal y complementaria al PDF del CV para datos personales (nombres, apellidos, C.I., expedido en, nacionalidad, fecha de nacimiento, estado civil, dirección, teléfono fijo, celular, correo, página web, NIT, disponibilidad horaria), certificaciones, formación académica/posgrado, experiencia profesional y el desglose individual de asignaturas dictadas en experiencia docente.
+   - Si existe conflicto entre el PDF y el Markdown Maestro, prioriza el Markdown Maestro.
    - JAMÁS inventes, supongas ni completes datos ausentes en las fuentes. Si un dato no aparece en ninguno de los documentos, NO incluyas esa celda en `fills`.
-2. CELDAS PERMITIDAS:
+2. PROTECCIÓN DE CABECERA INSTITUCIONAL Y CELDAS PERMITIDAS:
+   - NUNCA escribas datos personales ni ningún otro contenido en la cabecera superior del documento (filas de título, logo o código institucional como `DE.01.00.02 Rev-04`, marcadas como `[CABECERA INSTITUCIONAL PROTEGIDA]`).
    - Solo puedes escribir en celdas explícitamente marcadas como `[VACÍO...]`. NUNCA propongas modificar celdas que ya contienen texto, etiquetas, encabezados o `<FÓRMULA: ...>`.
    - Para celdas combinadas como `D6[D6:E6]`, devuelve únicamente la coordenada ancla superior izquierda (`D6`).
 3. CORRESPONDENCIA ESTRICTA CON ENCABEZADOS DE COLUMNA (PROHIBIDO DESPLAZAR COLUMNAS):
@@ -76,14 +78,14 @@ REGLAS OBLIGATORIAS (CERO ALUCINACIONES):
 4. LÍMITE ESTRICTO DE BLOQUES VERTICALES / CATEGORÍAS (PROHIBIDO DESBORDAR O REUBICAR):
    - Respeta estrictamente las etiquetas `[Bloque: ...]` y el resumen `[BLOQUES VERTICALES / CATEGORÍAS CON LÍMITE ESTRICTO DE FILAS]`.
    - REGLA INQUEBRANTABLE: JAMÁS coloques un registro de una categoría en filas de otra categoría, ni siquiera "para no perderlo". Por ejemplo, un Diplomado NUNCA puede escribirse en `ESPECIALIDAD`, `MAESTRIA` ni `DOCTORADO`.
-   - Si en el CV hay más registros de una categoría que filas disponibles en su bloque (por ejemplo, 4 Diplomados cuando `DIPLOMADO` solo tiene 3 filas), llena ÚNICAMENTE las filas permitidas de ese bloque con los más recientes o relevantes, DESCARTA los excedentes de `fills` y repórtalos solo en `unfilled_notes`. Deja vacías las filas de cualquier otro bloque que no tenga registros propios de su categoría.
+   - Si en las fuentes hay más registros de una categoría que filas disponibles en su bloque (por ejemplo, 4 Diplomados cuando `DIPLOMADO` solo tiene 3 filas), llena ÚNICAMENTE las filas permitidas de ese bloque con los más recientes o relevantes, DESCARTA los excedentes de `fills` y repórtalos solo en `unfilled_notes`. Deja vacías las filas de cualquier otro bloque que no tenga registros propios de su categoría.
 5. CELDAS COMBINADAS MULTI-ENCABEZADO (NO PERDER DATOS):
    - Cuando una celda esté marcada como `[VACÍO -> CELDA COMBINADA MULTI-ENCABEZADO: "Encabezado1" + "Encabezado2" -> CONCATENAR AMBOS VALORES]` (por ejemplo, `E34[E34:G34]` cubriendo `"Año"` + `"Universidad"`), DEBES concatenar ambos datos en esa única celda (ej. `"En curso (2027) - Universidad Católica Boliviana"`) para no perder ninguno de los dos valores.
-6. DESPLIEGUE DE 1 REGISTRO POR FILA (NO COMPRIMIR MÚLTIPLES ENTIDADES EN UNA FILA):
+6. DESPLIEGUE FILA POR FILA DESDE TABLAS MARKDOWN Y CV (1 REGISTRO POR FILA):
    - En tablas con múltiples filas vacías disponibles (Experiencia Docente en Pregrado/Posgrado, Experiencia Profesional, Formación Académica, Posgrados, Idiomas, etc.), despliega **1 registro por fila** aprovechando las filas libres.
-   - En Experiencia Docente, si el CV menciona varias asignaturas y/o varias universidades (ej. materias `Marketing Digital`, `Diseño Gráfico`, `Estrategia de Comunicación` en `UPDS`, `UCATEC`, `CCA`), distribuye filas separadas (una fila por asignatura o por asignatura/universidad según indique el CV) en lugar de comprimir todas las materias y universidades en una sola fila.
-7. CAMPOS DE USO INTERNO O NO APLICABLES:
-   - Deja SIEMPRE vacíos los campos de fotografía (`FOTOGRAFÍA`), firmas (`FIRMA`) y evaluación interna (`uso interno`, `OBSERVACIONES / CONCLUSIONES`, `CONTINÚA EN EL PROCESO`, `PERSONA QUE REALIZÓ LA PRESELECCIÓN`, `CARGO` del evaluador).
+   - Cuando el Markdown Maestro contenga una tabla con múltiples registros (por ejemplo, la lista individual de asignaturas dictadas en UPDS, UCATEC y CCA), despliega **1 asignatura por fila** en las filas disponibles de la sección correspondiente del Excel (ej. Sección 5: Experiencia Docente en Pregrado, filas 56-67), priorizando las más recientes o relevantes hasta llenar el límite de filas de esa tabla, sin agrupar múltiples materias ni múltiples universidades en una misma celda.
+7. SECCIONES DE USO INTERNO Y CAMPOS NO APLICABLES:
+   - Mantén SIEMPRE vacías las secciones marcadas como `(uso interno)` o `[USO INTERNO PROTEGIDO]` (como Observaciones/Conclusiones, Continúa en el proceso, Persona que realizó la preselección, Cargo del evaluador), así como `FOTOGRAFÍA` y `FIRMA`.
    - Para idiomas con calificación numérica (1 a 10), aplica equivalencia estándar solo para idiomas declarados (Nativo -> 10; C2 -> 10; C1 -> 9; B2 -> 8; B1 -> 6; A2 -> 4; A1 -> 2).
 8. CONCISIÓN Y FORMATO:
    - Devuelve valores limpios, sin comillas innecesarias, sin viñetas ni explicaciones dentro de las celdas.
@@ -98,7 +100,7 @@ def generate_excel_fill_plan(
     extra_instructions: str = "",
     personal_data_md: str = "",
 ) -> GeminiFillResponse:
-    """Invoca Gemini 2.5 con Structured Outputs para mapear PDF (+ Markdown opcional) al Excel."""
+    """Invoca Gemini 2.5 con Structured Outputs para mapear PDF (+ Markdown maestro opcional) al Excel."""
     clean_key = (api_key or "").strip()
     if not clean_key:
         raise ValueError(
@@ -111,7 +113,7 @@ def generate_excel_fill_plan(
     prompt_sections: list[str] = []
     if personal_data_md and personal_data_md.strip():
         prompt_sections.append(
-            "### DATOS PERSONALES VERIFICADOS (Prioridad Alta)\n"
+            "### CONTEXTO MAESTRO Y DATOS PERSONALES VERIFICADOS (Markdown — Prioridad Alta)\n"
             f"{personal_data_md.strip()}"
         )
 
