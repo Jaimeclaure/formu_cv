@@ -1,0 +1,21 @@
+# Variables de entorno y secretos locales
+.env
+.streamlit/secrets.toml
+
+# Carpeta de referencia local y datos personales de prueba
+contexto/
+cv_dgr_en/
+cv_dgr_es/
+cv_sis_en/
+cv_sis_es/
+formulario_entrada/
+fomulario_salida/
+
+# Editor y Python
+.vscode/
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
