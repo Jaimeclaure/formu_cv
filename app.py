@@ -96,29 +96,15 @@ def build_output_filename(original_name: str) -> str:
 with st.sidebar:
     st.header("⚙️ Configuración")
 
-    api_key_input = st.text_input(
-        "Gemini API Key",
-        type="password",
-        placeholder="AIza... (vacío = usar st.secrets o .env)",
-        help=(
-            "Ingresa tu clave de Google AI Studio. Si la dejas vacía, la app buscará "
-            "automáticamente GEMINI_API_KEY en st.secrets o en el entorno local."
-        ),
-    )
-
-    active_api_key, key_source = resolve_api_key(api_key_input)
-    if active_api_key:
-        st.markdown(
-            f'<span class="status-pill">✓ API Key lista ({key_source})</span>',
-            unsafe_allow_html=True,
+    active_api_key, _ = resolve_api_key("")
+    if not active_api_key:
+        api_key_input = st.text_input(
+            "Gemini API Key",
+            type="password",
+            placeholder="AIza...",
         )
-    else:
-        st.markdown(
-            '<span class="status-pill status-pill-warn">⚠ Falta API Key</span>',
-            unsafe_allow_html=True,
-        )
-
-    st.divider()
+        active_api_key, _ = resolve_api_key(api_key_input)
+        st.divider()
 
     selected_model = st.selectbox(
         "Modelo Gemini 2.5",
