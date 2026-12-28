@@ -98,28 +98,121 @@ def _clean_cell_display(value: Any) -> str:
     return " / ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
-def _build_merged_maps(ws: Any) -> tuple[dict[str, str], dict[str, str]]:
+def _build_merged_maps(
+    ws: Any,
+) -> tuple[dict[str, str], dict[str, str], dict[str, tuple[int, int, int, int]]]:
     """Construye mapas de celdas combinadas:
     - ``anchor_map``: cualquier coordenada dentro de un rango combinado -> celda ancla superior izquierda.
     - ``span_map``: celda ancla -> rango completo (ej. ``D6 -> D6:E6``).
+    - ``bounds_map``: celda ancla -> ``(min_row, max_row, min_col, max_col)``.
     """
     anchor_map: dict[str, str] = {}
     span_map: dict[str, str] = {}
+    bounds_map: dict[str, tuple[int, int, int, int]] = {}
 
     for merged_range in ws.merged_cells.ranges:
         anchor_coord = f"{get_column_letter(merged_range.min_col)}{merged_range.min_row}"
         span_str = str(merged_range)
         span_map[anchor_coord] = span_str
+        bounds_map[anchor_coord] = (
+            merged_range.min_row,
+            merged_range.max_row,
+            merged_range.min_col,
+            merged_range.max_col,
+        )
         for row_idx in range(merged_range.min_row, merged_range.max_row + 1):
             for col_idx in range(merged_range.min_col, merged_range.max_col + 1):
                 coord = f"{get_column_letter(col_idx)}{row_idx}"
                 anchor_map[coord] = anchor_coord
 
-    return anchor_map, span_map
+    return anchor_map, span_map, bounds_map
+
+
+def _detect_vertical_blocks(
+    ws: Any,
+    bounds_map: dict[str, tuple[int, int, int, int]],
+    span_map: dict[str, str],
+) -> tuple[dict[int, str], list[dict[str, Any]]]:
+    """Detecta bloques delimitados por celdas combinadas verticales con etiqueta
+    (ej. ``B26:B29="DIPLOMADO"``, ``B30:B32="ESPECIALIDAD"``).
+
+    Retorna:
+    - ``row_to_block``: mapa ``row_idx -> etiqueta del bloque``.
+    - ``blocks``: lista ordenada de metadatos de cada bloque vertical.
+    """
+    row_to_block: dict[int, str] = {}
+    blocks: list[dict[str, Any]] = []
+
+    for anchor_coord, (min_r, max_r, min_c, max_c) in sorted(
+        bounds_map.items(), key=lambda kv: (kv[1][0], kv[1][2])
+    ):
+        if max_r <= min_r:
+            continue
+        val = ws[anchor_coord].value
+        if val is None or str(val).strip() == "":
+            continue
+        label = _clean_cell_display(val)
+        # Ignorar cuadros no tabulares como FOTOGRAFÍA o sellos en columnas derechas
+        if label.upper() in {"FOTOGRAFÍA", "FOTOGRAFIA", "FOTO"} or "REV-" in label.upper():
+            continue
+
+        blocks.append(
+            {
+                "label": label,
+                "span": span_map[anchor_coord],
+                "min_row": min_r,
+                "max_row": max_r,
+                "min_col": min_c,
+                "max_col": max_c,
+                "fillable_rows": [],
+            }
+        )
+        for r in range(min_r, max_r + 1):
+            row_to_block[r] = label
+
+    return row_to_block, blocks
+
+
+def _format_header_summary(col_headers: dict[int, str]) -> str:
+    """Agrupa columnas consecutivas con el mismo encabezado en una descripción legible.
+
+    Ej.: ``Col B="Grado académico" | Col C:D="Título obtenido" | Col E="Año" | Col F:G="Universidad"``
+    """
+    if not col_headers:
+        return ""
+
+    sorted_cols = sorted(col_headers.keys())
+    groups: list[tuple[int, int, str]] = []
+    start_c = sorted_cols[0]
+    prev_c = sorted_cols[0]
+    curr_label = col_headers[start_c]
+
+    for c in sorted_cols[1:]:
+        lbl = col_headers[c]
+        if c == prev_c + 1 and lbl == curr_label:
+            prev_c = c
+        else:
+            groups.append((start_c, prev_c, curr_label))
+            start_c = c
+            prev_c = c
+            curr_label = lbl
+    groups.append((start_c, prev_c, curr_label))
+
+    parts: list[str] = []
+    for c1, c2, lbl in groups:
+        col_ref = (
+            f"Col {get_column_letter(c1)}"
+            if c1 == c2
+            else f"Col {get_column_letter(c1)}:{get_column_letter(c2)}"
+        )
+        parts.append(f'{col_ref}="{lbl}"')
+    return " | ".join(parts)
 
 
 def analyze_excel_structure(excel_bytes: bytes) -> WorkbookStructure:
-    """Analiza todas las hojas del Excel y extrae etiquetas y casillas vacías rellenables."""
+    """Analiza todas las hojas del Excel y extrae etiquetas, encabezados de columna,
+    bloques verticales, celdas combinadas multi-encabezado y casillas vacías rellenables.
+    """
     if not excel_bytes:
         raise ValueError("El archivo Excel está vacío.")
 
@@ -128,7 +221,7 @@ def analyze_excel_structure(excel_bytes: bytes) -> WorkbookStructure:
     total_fillable = 0
 
     for ws in wb.worksheets:
-        anchor_map, span_map = _build_merged_maps(ws)
+        anchor_map, span_map, bounds_map = _build_merged_maps(ws)
 
         # Determinar límites activos reales (incluyendo celdas con valor, borde o combinación)
         active_min_col = ws.max_column
@@ -168,13 +261,82 @@ def analyze_excel_structure(excel_bytes: bytes) -> WorkbookStructure:
             )
             continue
 
+        row_to_block, vertical_blocks = _detect_vertical_blocks(ws, bounds_map, span_map)
+        block_by_label = {b["label"]: b for b in vertical_blocks}
+
         row_lines: list[str] = []
         empty_fillable: list[str] = []
+        active_col_headers: dict[int, str] = {}
+        active_col_span = max(1, active_max_col - active_min_col + 1)
 
         for r in range(1, active_max_row + 1):
-            tokens: list[str] = []
-            row_has_signal = False
+            # Primera pasada sobre la fila para detectar si es banner de sección o fila de encabezados
+            non_empty_entries: list[tuple[int, int, str, str, bool]] = []
+            empty_entries: list[tuple[int, int, str]] = []
 
+            for c in range(active_min_col, active_max_col + 1):
+                cell = ws.cell(row=r, column=c)
+                if isinstance(cell, MergedCell):
+                    continue
+
+                coord = cell.coordinate
+                if coord in bounds_map:
+                    min_r_b, max_r_b, min_c_b, max_c_b = bounds_map[coord]
+                    is_vertical_merge = max_r_b > min_r_b
+                else:
+                    min_c_b, max_c_b = c, c
+                    is_vertical_merge = False
+
+                val = cell.value
+                if val is not None and str(val).strip() != "":
+                    val_str = _clean_cell_display(val)
+                    non_empty_entries.append((min_c_b, max_c_b, coord, val_str, is_vertical_merge))
+                else:
+                    is_styled_or_merged = (
+                        coord in span_map
+                        or _has_visible_border(cell)
+                        or _has_visible_fill(cell)
+                    )
+                    if is_styled_or_merged:
+                        empty_entries.append((min_c_b, max_c_b, coord))
+
+            if not non_empty_entries and not empty_entries:
+                continue
+
+            # Detectar banner de sección (una sola celda que abarca la mayoría de columnas y sin vacíos)
+            is_section_banner = False
+            if len(non_empty_entries) == 1 and not empty_entries:
+                c1, c2, _, _, _ = non_empty_entries[0]
+                if (c2 - c1 + 1) >= max(2, active_col_span - 1):
+                    is_section_banner = True
+                    active_col_headers = {}
+
+            # Detectar fila de encabezados de tabla:
+            # - Al menos 2 celdas con texto y ninguna vacía en la fila (ej. filas 5, 19, 26, 30, 33, 36, 47, 55, 70, 78, 92, 101, 107)
+            is_table_header_row = (
+                not is_section_banner
+                and len(non_empty_entries) >= 2
+                and len(empty_entries) == 0
+                and not any(val.startswith("=") for _, _, _, val, _ in non_empty_entries)
+            )
+            if is_table_header_row:
+                new_headers: dict[int, str] = {}
+                for c1, c2, _, val_str, is_vmerge in non_empty_entries:
+                    # Las etiquetas de bloque vertical en columna izquierda (ej. DIPLOMADO) no son encabezados de columna rellenable
+                    if is_vmerge:
+                        continue
+                    for col_i in range(c1, c2 + 1):
+                        new_headers[col_i] = val_str
+                if new_headers:
+                    active_col_headers = new_headers
+
+            # Registrar filas rellenables pertenecientes a bloques verticales
+            block_label = row_to_block.get(r)
+            if block_label and empty_entries and block_label in block_by_label:
+                block_by_label[block_label]["fillable_rows"].append(r)
+
+            # Construir tokens detallados de la fila
+            tokens: list[str] = []
             for c in range(active_min_col, active_max_col + 1):
                 cell = ws.cell(row=r, column=c)
                 if isinstance(cell, MergedCell):
@@ -185,26 +347,78 @@ def analyze_excel_structure(excel_bytes: bytes) -> WorkbookStructure:
                 val = cell.value
 
                 if val is not None and str(val).strip() != "":
-                    row_has_signal = True
                     val_str = _clean_cell_display(val)
                     if isinstance(val, str) and val.startswith("="):
-                        tokens.append(f'{coord}{span_suffix}=<FÓRMULA: {val_str}>')
+                        tokens.append(f"{coord}{span_suffix}=<FÓRMULA: {val_str}>")
                     else:
                         tokens.append(f'{coord}{span_suffix}="{val_str}"')
                 else:
-                    # Celda vacía: incluirla como rellenable si tiene borde, combinación o está en una fila activa
                     is_styled_or_merged = (
                         coord in span_map
                         or _has_visible_border(cell)
                         or _has_visible_fill(cell)
                     )
-                    if is_styled_or_merged:
-                        row_has_signal = True
-                        empty_fillable.append(coord)
+                    if not is_styled_or_merged:
+                        continue
+
+                    empty_fillable.append(coord)
+
+                    # Determinar encabezados cubiertos por esta celda vacía
+                    if coord in bounds_map:
+                        _, _, min_c_b, max_c_b = bounds_map[coord]
+                    else:
+                        min_c_b, max_c_b = c, c
+
+                    covered_headers: list[str] = []
+                    for col_i in range(min_c_b, max_c_b + 1):
+                        hdr = active_col_headers.get(col_i)
+                        if hdr and hdr not in covered_headers:
+                            covered_headers.append(hdr)
+
+                    if len(covered_headers) >= 2:
+                        joined_hdrs = '" + "'.join(covered_headers)
+                        tokens.append(
+                            f'{coord}{span_suffix}=[VACÍO -> CELDA COMBINADA MULTI-ENCABEZADO: "{joined_hdrs}" -> CONCATENAR AMBOS VALORES]'
+                        )
+                    elif len(covered_headers) == 1:
+                        tokens.append(
+                            f'{coord}{span_suffix}=[VACÍO -> Col: "{covered_headers[0]}"]'
+                        )
+                    else:
                         tokens.append(f"{coord}{span_suffix}=[VACÍO]")
 
-            if row_has_signal and tokens:
-                row_lines.append(f"Fila {r}: " + " | ".join(tokens))
+            if tokens:
+                block_tag = (
+                    f" [Bloque: {block_label} — SOLO {block_label}, PROHIBIDO otra categoría]"
+                    if block_label
+                    else ""
+                )
+                row_lines.append(f"Fila {r}{block_tag}: " + " | ".join(tokens))
+                if is_table_header_row and active_col_headers:
+                    row_lines.append(
+                        f"  ↳ [ENCABEZADOS DE TABLA]: {_format_header_summary(active_col_headers)}"
+                    )
+
+        # Resumen de bloques verticales con límites estrictos de filas al inicio de la hoja
+        header_preamble: list[str] = []
+        valid_blocks = [b for b in vertical_blocks if b["fillable_rows"]]
+        if valid_blocks:
+            header_preamble.append(
+                "[BLOQUES VERTICALES / CATEGORÍAS CON LÍMITE ESTRICTO DE FILAS]"
+            )
+            for b in valid_blocks:
+                f_rows = b["fillable_rows"]
+                row_range = (
+                    f"fila {f_rows[0]}"
+                    if len(f_rows) == 1
+                    else f"filas {f_rows[0]}-{f_rows[-1]}"
+                )
+                header_preamble.append(
+                    f'- "{b["label"]}" ({b["span"]}): {row_range} (máximo {len(f_rows)} registro(s); PROHIBIDO desbordar a otro bloque)'
+                )
+            header_preamble.append("")
+
+        prompt_repr = "\n".join(header_preamble + row_lines)
 
         total_fillable += len(empty_fillable)
         sheet_structures.append(
@@ -215,7 +429,7 @@ def analyze_excel_structure(excel_bytes: bytes) -> WorkbookStructure:
                 empty_fillable_coords=empty_fillable,
                 merged_anchor_map=anchor_map,
                 merged_span_map=span_map,
-                prompt_representation="\n".join(row_lines),
+                prompt_representation=prompt_repr,
             )
         )
 
@@ -239,9 +453,10 @@ def apply_fills_to_excel(
     - No modifica estilos, fuentes, bordes, colores, imágenes ni anchos de columna.
     """
     wb = openpyxl.load_workbook(io.BytesIO(excel_bytes))
-    sheet_maps: dict[str, tuple[dict[str, str], dict[str, str]]] = {
-        ws.title: _build_merged_maps(ws) for ws in wb.worksheets
-    }
+    sheet_maps: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+    for ws in wb.worksheets:
+        a_map, s_map, _ = _build_merged_maps(ws)
+        sheet_maps[ws.title] = (a_map, s_map)
 
     applied: list[AppliedCellChange] = []
     skipped: list[SkippedCellChange] = []
@@ -256,7 +471,6 @@ def apply_fills_to_excel(
             continue
 
         if sheet_name not in wb.sheetnames:
-            # Si solo existe una hoja y el modelo dio un nombre ligeramente distinto, usar la única hoja
             if len(wb.sheetnames) == 1:
                 sheet_name = wb.sheetnames[0]
             else:

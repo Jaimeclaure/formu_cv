@@ -1,5 +1,6 @@
 """Aplicación web en Streamlit para autocompletar formularios Excel (.xlsx)
-utilizando exclusivamente el contexto de un CV en PDF mediante Gemini 2.5 API.
+utilizando el contexto de un CV en PDF (y opcionalmente un Markdown de datos
+personales verificados) mediante Gemini 2.5 API.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
+from openpyxl.utils import get_column_letter
 
 from services.excel_service import (
     analyze_excel_structure,
@@ -44,21 +46,6 @@ st.markdown(
         margin-top: -0.4rem;
         margin-bottom: 1.25rem;
     }
-    .status-pill {
-        display: inline-block;
-        padding: 0.2rem 0.65rem;
-        border-radius: 999px;
-        font-size: 0.8rem;
-        font-weight: 600;
-        border: 1px solid rgba(16, 185, 129, 0.4);
-        background: rgba(16, 185, 129, 0.12);
-        color: #34D399;
-    }
-    .status-pill-warn {
-        border: 1px solid rgba(245, 158, 11, 0.45);
-        background: rgba(245, 158, 11, 0.12);
-        color: #FBBF24;
-    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -75,7 +62,6 @@ def resolve_api_key(ui_input: str) -> tuple[str, str]:
         if secret_key and str(secret_key).strip():
             return str(secret_key).strip(), "st.secrets"
     except Exception:
-        # st.secrets puede no existir en entornos locales sin .streamlit/secrets.toml
         pass
 
     env_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -88,6 +74,14 @@ def resolve_api_key(ui_input: str) -> tuple[str, str]:
 def build_output_filename(original_name: str) -> str:
     stem = Path(original_name).stem
     return f"{stem}_completado.xlsx"
+
+
+def decode_markdown_bytes(raw_bytes: bytes) -> str:
+    """Decodifica un archivo Markdown/texto en memoria de forma segura (UTF-8)."""
+    try:
+        return raw_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return raw_bytes.decode("utf-8", errors="replace").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +121,7 @@ with st.sidebar:
     st.caption(
         "🔒 **Privacidad y fidelidad:** El archivo Excel se modifica en memoria "
         "conservando estilos, celdas combinadas, imágenes y fórmulas. Solo se "
-        "escriben datos presentes en el PDF."
+        "escriben datos presentes en el PDF o en el archivo de datos personales."
     )
 
 
@@ -137,17 +131,18 @@ with st.sidebar:
 st.title("📄 FormuCV · Autocompletado de Formularios Excel")
 st.markdown(
     '<p class="hero-subtitle">'
-    "Sube un CV en PDF y un formulario Excel (.xlsx). Gemini 2.5 extraerá los datos "
-    "del PDF y rellenará cada casilla respetando estrictamente el formato original."
+    "Sube un CV en PDF, opcionalmente un Markdown con datos personales verificados, "
+    "y un formulario Excel (.xlsx). Gemini 2.5 rellenará cada casilla respetando "
+    "estrictamente el formato original."
     "</p>",
     unsafe_allow_html=True,
 )
 
 
 # ---------------------------------------------------------------------------
-# Carga de archivos
+# Carga de archivos (3 columnas)
 # ---------------------------------------------------------------------------
-col_pdf, col_excel = st.columns(2, gap="large")
+col_pdf, col_md, col_excel = st.columns(3, gap="medium")
 
 with col_pdf:
     st.subheader("1. CV de contexto (PDF)")
@@ -155,22 +150,32 @@ with col_pdf:
         "Sube el archivo PDF con el currículum",
         type=["pdf"],
         key="pdf_uploader",
-        help="Solo archivos PDF con texto seleccionable.",
+        help="Obligatorio. Solo archivos PDF con texto seleccionable.",
+    )
+
+with col_md:
+    st.subheader("2. Datos personales (Opcional)")
+    uploaded_md = st.file_uploader(
+        "Sube datos personales en Markdown (.md / .txt)",
+        type=["md", "txt"],
+        key="md_uploader",
+        help="Opcional. Sus datos personales (CI, NIT, dirección, fecha de nacimiento, etc.) tienen prioridad alta.",
     )
 
 with col_excel:
-    st.subheader("2. Formulario objetivo (Excel)")
+    st.subheader("3. Formulario objetivo (Excel)")
     uploaded_excel = st.file_uploader(
         "Sube el formulario en formato .xlsx",
         type=["xlsx"],
         key="excel_uploader",
-        help="Se preservarán estilos, fuentes, bordes, celdas combinadas e imágenes.",
+        help="Obligatorio. Se preservarán estilos, fuentes, bordes, celdas combinadas e imágenes.",
     )
 
 
-# Reiniciar resultado almacenado si el usuario cambia cualquiera de los dos archivos
+# Reiniciar resultado almacenado si el usuario cambia cualquiera de los archivos
 current_signature = (
     (uploaded_pdf.name, uploaded_pdf.size) if uploaded_pdf else None,
+    (uploaded_md.name, uploaded_md.size) if uploaded_md else None,
     (uploaded_excel.name, uploaded_excel.size) if uploaded_excel else None,
 )
 if st.session_state.get("last_files_signature") != current_signature:
@@ -180,6 +185,7 @@ if st.session_state.get("last_files_signature") != current_signature:
 
 # Vista previa rápida al cargar archivos
 pdf_preview_data = None
+personal_md_text = ""
 excel_preview_data = None
 
 if uploaded_pdf is not None:
@@ -187,9 +193,9 @@ if uploaded_pdf is not None:
         pdf_preview_data = extract_pdf_content(uploaded_pdf.getvalue())
         with col_pdf:
             st.caption(
-                f"📑 {pdf_preview_data.page_count} página(s) · "
-                f"{pdf_preview_data.char_count:,} caracteres · "
-                f"Motor: `{pdf_preview_data.extractor}`"
+                f"📑 {pdf_preview_data.page_count} pág. · "
+                f"{pdf_preview_data.char_count:,} car. · "
+                f"`{pdf_preview_data.extractor}`"
             )
             for warn in pdf_preview_data.warnings:
                 st.warning(warn)
@@ -205,6 +211,25 @@ if uploaded_pdf is not None:
         with col_pdf:
             st.error(f"Error al leer el PDF: {err}")
 
+if uploaded_md is not None:
+    try:
+        personal_md_text = decode_markdown_bytes(uploaded_md.getvalue())
+        with col_md:
+            st.caption(
+                f"🪪 Datos verificados · {len(personal_md_text):,} caracteres · Prioridad alta"
+            )
+            with st.expander("Ver datos personales cargados", expanded=False):
+                st.text_area(
+                    "Contenido Markdown",
+                    value=personal_md_text,
+                    height=220,
+                    disabled=True,
+                    label_visibility="collapsed",
+                )
+    except Exception as err:
+        with col_md:
+            st.error(f"Error al leer el archivo Markdown: {err}")
+
 if uploaded_excel is not None:
     try:
         excel_preview_data = analyze_excel_structure(uploaded_excel.getvalue())
@@ -212,7 +237,7 @@ if uploaded_excel is not None:
             sheet_names = ", ".join(s.name for s in excel_preview_data.sheets)
             st.caption(
                 f"📊 {len(excel_preview_data.sheets)} hoja(s): `{sheet_names}` · "
-                f"{excel_preview_data.total_fillable_cells} casillas vacías detectadas"
+                f"{excel_preview_data.total_fillable_cells} casillas vacías"
             )
             with st.expander("Ver mapa estructural detectado del Excel", expanded=False):
                 st.text_area(
@@ -255,7 +280,7 @@ if run_btn:
     else:
         try:
             with st.status("Procesando documentos con Gemini 2.5...", expanded=True) as status:
-                st.write("1/3 · Verificando contenido extraído del PDF y mapa del Excel...")
+                st.write("1/3 · Verificando contenido del PDF, datos personales y mapa del Excel...")
                 excel_bytes = uploaded_excel.getvalue()
 
                 st.write(f"2/3 · Consultando `{selected_model}` (Structured Outputs)...")
@@ -265,6 +290,7 @@ if run_btn:
                     excel_structure_text=excel_preview_data.to_prompt_text(),
                     model_name=selected_model,
                     extra_instructions=extra_instructions,
+                    personal_data_md=personal_md_text,
                 )
 
                 st.write("3/3 · Escribiendo celdas en el Excel preservando el formato original...")
@@ -297,7 +323,7 @@ if run_btn:
 # ---------------------------------------------------------------------------
 result = st.session_state.get("last_result")
 if result:
-    st.subheader("3. Resultado y Descarga")
+    st.subheader("4. Resultado y Descarga")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Celdas rellenadas", len(result["applied"]))
@@ -369,8 +395,6 @@ if result:
         )
         preview_rows = build_sheet_preview_rows(result["output_bytes"], selected_sheet)
         if preview_rows:
-            from openpyxl.utils import get_column_letter
-
             col_count = len(preview_rows[0])
             headers = ["Fila"] + [get_column_letter(i) for i in range(1, col_count)]
             df_preview = pd.DataFrame(preview_rows, columns=headers)
