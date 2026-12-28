@@ -35,7 +35,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Estilos sutiles para mejorar contraste y jerarquía visual en modo oscuro
+# Estilos sutiles para mejorar contraste, jerarquía visual y convertir cada cuadro de carga
+# en una zona completa de arrastrar y soltar (drag & drop)
 st.markdown(
     """
     <style>
@@ -45,6 +46,59 @@ st.markdown(
         font-size: 1.02rem;
         margin-top: -0.4rem;
         margin-bottom: 1.25rem;
+    }
+
+    /* Todo el cuadro de upload actúa como área activa de arrastrar y soltar */
+    [data-testid="stFileUploader"] {
+        position: relative;
+    }
+    [data-testid="stFileUploader"] > label[data-testid="stWidgetLabel"] {
+        position: absolute;
+        top: 1.05rem;
+        left: 1rem;
+        right: 1rem;
+        z-index: 2;
+        pointer-events: none;
+        justify-content: center;
+        text-align: center;
+        margin-bottom: 0 !important;
+    }
+    [data-testid="stFileUploader"] > label[data-testid="stWidgetLabel"] p {
+        font-size: 1.04rem !important;
+        font-weight: 700 !important;
+        color: #F0F6FC !important;
+    }
+    [data-testid="stFileUploaderDropzone"] {
+        min-height: 195px;
+        padding: 3.7rem 1.25rem 1.5rem 1.25rem !important;
+        border: 2px dashed rgba(148, 163, 184, 0.35) !important;
+        border-radius: 14px !important;
+        background: rgba(22, 27, 34, 0.85) !important;
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: center !important;
+        justify-content: center !important;
+        gap: 0.75rem !important;
+        text-align: center !important;
+        cursor: pointer !important;
+        transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease !important;
+    }
+    [data-testid="stFileUploaderDropzone"]:hover {
+        border-color: #10B981 !important;
+        background: rgba(16, 185, 129, 0.08) !important;
+        box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.14) !important;
+    }
+    [data-testid="stFileUploaderDropzoneInstructions"] {
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: center !important;
+        gap: 0.3rem !important;
+        margin-right: 0 !important;
+    }
+    [data-testid="stFileUploaderDropzoneInstructions"] > div {
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: center !important;
     }
     </style>
     """,
@@ -140,35 +194,29 @@ st.markdown(
 
 
 # ---------------------------------------------------------------------------
-# Carga de archivos (3 columnas)
+# Carga de archivos (3 columnas — todo cada cuadro es zona drag & drop)
 # ---------------------------------------------------------------------------
 col_pdf, col_md, col_excel = st.columns(3, gap="medium")
 
 with col_pdf:
-    st.subheader("1. CV de contexto (PDF)")
     uploaded_pdf = st.file_uploader(
-        "Sube el archivo PDF con el currículum",
+        "📄 1. CV de contexto (PDF)",
         type=["pdf"],
         key="pdf_uploader",
-        help="Obligatorio. Solo archivos PDF con texto seleccionable.",
     )
 
 with col_md:
-    st.subheader("2. Datos personales (Opcional)")
     uploaded_md = st.file_uploader(
-        "Sube datos personales en Markdown (.md / .txt)",
+        "🪪 2. Datos personales (Opcional)",
         type=["md", "txt"],
         key="md_uploader",
-        help="Opcional. Sus datos personales (CI, NIT, dirección, fecha de nacimiento, etc.) tienen prioridad alta.",
     )
 
 with col_excel:
-    st.subheader("3. Formulario objetivo (Excel)")
     uploaded_excel = st.file_uploader(
-        "Sube el formulario en formato .xlsx",
+        "📊 3. Formulario objetivo (Excel)",
         type=["xlsx"],
         key="excel_uploader",
-        help="Obligatorio. Se preservarán estilos, fuentes, bordes, celdas combinadas e imágenes.",
     )
 
 
